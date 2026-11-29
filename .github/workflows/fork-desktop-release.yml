@@ -87,9 +87,24 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum v2rayN-windows-*-desktop.exe > SHA256SUMS.txt
-          if [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
-            echo "Expected a draft release for $GITHUB_REF_NAME."
-            exit 1
-          fi
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            v2rayN-windows-*-desktop.exe SHA256SUMS.txt
+          # GitHub can expose a draft under an untagged placeholder until publication.
+          release="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cer --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
+              [.[][] | select(.draft and .target_commitish == $sha and
+                (.tag_name == $tag or (.tag_name | test("^untagged-[a-f0-9]+$"))))]
+              | if length == 1 then .[0] else error("Expected one draft for this release commit") end')"
+          release_id="$(jq -r .id <<<"$release")"
+          upload_url="$(jq -r '.upload_url | split("{")[0]' <<<"$release")"
+          [[ "$upload_url" == "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets" ]]
+          for file in v2rayN-windows-*-desktop.exe SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            if jq -e --arg file "$file" --arg digest "$digest" \
+              'any(.assets[]; .name == $file and .digest == $digest and .state == "uploaded")' <<<"$release" >/dev/null; then
+              continue
+            fi
+            curl --silent --show-error --fail-with-body \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" "$upload_url?name=$file" |
+              jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest'
+          done
