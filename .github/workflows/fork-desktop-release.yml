@@ -1,0 +1,95 @@
+name: Build fork Windows Desktop release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'bigbangwill/v2rayN'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            suffix: '64'
+          - arch: x86
+            suffix: '86'
+          - arch: arm64
+            suffix: arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.115
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Windows Desktop installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($version -notmatch '^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$') {
+            throw "Invalid release tag $env:GITHUB_REF_NAME"
+          }
+          $config = Get-Content global.json -Raw | ConvertFrom-Json -AsHashtable
+          $config.sdk = @{ version = '10.0.115' }
+          $config | ConvertTo-Json -Depth 4 | Set-Content global.json
+          ./package-windows.ps1 -Arch $env:BUILD_ARCH -Flavor desktop -Version $version -XrayRef v26.11.9
+          if (-not $?) { throw 'Windows Desktop packaging failed.' }
+          $core = ".v2rayn-windows-build/publish-desktop-$env:BUILD_ARCH/bin/xray/xray.exe"
+          $binary = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $core).Path))
+          if (-not ($binary.Contains('V2RAYN_DOWNLOAD_PIPE') -and $binary.Contains('DL02'))) {
+            throw 'The packaged Xray core is missing the Active Downloads patch.'
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-desktop-${{ matrix.arch }}
+          path: dist/v2rayN-windows-${{ matrix.suffix }}-desktop.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-desktop-*
+          merge-multiple: true
+          path: dist
+
+      - name: Attach installers to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum v2rayN-windows-*-desktop.exe > SHA256SUMS.txt
+          if [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "Expected a draft release for $GITHUB_REF_NAME."
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            v2rayN-windows-*-desktop.exe SHA256SUMS.txt
