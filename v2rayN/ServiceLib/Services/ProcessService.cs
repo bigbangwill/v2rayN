@@ -5,10 +5,13 @@ public class ProcessService : IDisposable
     private readonly Process _process;
     private readonly Func<bool, string, Task>? _updateFunc;
     private bool _isDisposed;
+    private int? _id;
 
-    public int Id => _process.Id;
+    public int Id => _id ?? _process.Id;
     public IntPtr Handle => _process.Handle;
     public bool HasExited => _process.HasExited;
+    public string? DownloadMonitorPipe { get; init; }
+    public bool HasTunnelDownloadApi { get; init; }
 
     public ProcessService(
         string fileName,
@@ -56,6 +59,7 @@ public class ProcessService : IDisposable
     public async Task StartAsync(string pwd = null)
     {
         _process.Start();
+        _id = _process.Id;
 
         if (_process.StartInfo.RedirectStandardOutput)
         {

@@ -4,6 +4,11 @@ public partial class CoreConfigSingboxService
 {
     private void GenExperimental()
     {
+        if (context.IsWindows && context.IsTunEnabled)
+        {
+            _coreConfig.route.find_process = true;
+        }
+
         //if (_config.guiItem.enableStatistics)
         {
             _coreConfig.experimental ??= new Experimental4Sbox();

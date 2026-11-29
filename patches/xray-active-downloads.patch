@@ -1,0 +1,471 @@
+diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
+index 4a3bb6d..1606eb2 100644
+--- a/app/proxyman/inbound/worker.go
++++ b/app/proxyman/inbound/worker.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/xtls/xray-core/proxy"
+ 	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/downloadmonitor"
+ 	"github.com/xtls/xray-core/transport/internet/hysteria"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"github.com/xtls/xray-core/transport/internet/tcp"
+@@ -59,6 +60,11 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
+ }
+ 
+ func (w *tcpWorker) callback(conn stat.Connection) {
++	downloadSocket := downloadmonitor.Track(w.tag, stat.TryUnwrapStatsConn(conn))
++	if downloadSocket != 0 {
++		defer downloadmonitor.Untrack(downloadSocket)
++	}
++
+ 	ctx, cancel := context.WithCancel(w.ctx)
+ 	sid := session.NewID()
+ 	ctx = c.ContextWithID(ctx, sid)
+@@ -145,6 +151,7 @@ func (w *tcpWorker) Start() error {
+ 		return errors.New("failed to listen TCP on ", w.port).Base(err)
+ 	}
+ 	w.hub = hub
++	downloadmonitor.Start(w.tag)
+ 	return nil
+ }
+ 
+diff --git a/go.mod b/go.mod
+index aa5694c..012816f 100644
+--- a/go.mod
++++ b/go.mod
+@@ -41,6 +41,7 @@ require (
+ )
+ 
+ require (
++	github.com/Microsoft/go-winio v0.6.2
+ 	github.com/google/gopacket v1.1.19 // indirect
+ 	github.com/huin/goupnp v1.2.0 // indirect
+ 	github.com/jackpal/go-nat-pmp v1.0.2 // indirect
+diff --git a/go.sum b/go.sum
+index a69efbe..8f3494c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,3 +1,5 @@
++github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
++github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
+ github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
+ github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
+ github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index 59b643b..b5fde64 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/xtls/xray-core/features/stats"
+ 	"github.com/xtls/xray-core/transport"
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/downloadmonitor"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ )
+ 
+@@ -38,8 +39,9 @@ type Handler struct {
+ }
+ 
+ type tunUDPStatsWriter struct {
+-	writer  buf.Writer
+-	counter stats.Counter
++	writer          buf.Writer
++	counter         stats.Counter
++	downloadCounter *downloadmonitor.TunnelCounter
+ }
+ 
+ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -50,7 +52,12 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 			buf.ReleaseMulti(remaining)
+ 			return err
+ 		}
+-		w.counter.Add(int64(packetSize))
++		if w.counter != nil {
++			w.counter.Add(int64(packetSize))
++		}
++		if w.downloadCounter != nil {
++			w.downloadCounter.Add(packetSize)
++		}
+ 		mb = remaining
+ 	}
+ 	return nil
+@@ -61,7 +68,8 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ type TCPWriter struct {
+ 	Writer buf.Writer
+ 	// Counter counts what is written, if there is one
+-	Counter stats.Counter
++	Counter         stats.Counter
++	DownloadCounter *downloadmonitor.TunnelCounter
+ }
+ 
+ func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+@@ -72,6 +80,9 @@ func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	if w.Counter != nil {
+ 		w.Counter.Add(int64(size))
+ 	}
++	if w.DownloadCounter != nil {
++		w.DownloadCounter.Add(size)
++	}
+ 	return nil
+ }
+ 
+@@ -204,6 +215,7 @@ func (t *Handler) Start() error {
+ 
+ 	t.stack = tunStack
+ 	t.tun = tunInterface
++	downloadmonitor.StartTunnel()
+ 
+ 	errors.LogInfo(t.ctx, tunName, " up")
+ 	return nil
+@@ -248,10 +260,23 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
+ 	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
+ 	writer := buf.NewWriter(conn)
+-	if destination.Network != net.Network_UDP {
+-		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
+-	} else if t.downlinkCounter != nil {
+-		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
++	isUDP := destination.Network == net.Network_UDP
++	var counter *downloadmonitor.TunnelCounter
++	if source.Address != nil && source.Address.Family().IsIP() &&
++		destination.Address != nil && destination.Address.Family().IsIP() {
++		clientIP, _ := netip.AddrFromSlice(source.Address.IP())
++		destinationIP, _ := netip.AddrFromSlice(destination.Address.IP())
++		counter = downloadmonitor.TrackTunnel(
++			netip.AddrPortFrom(clientIP, source.Port.Value()),
++			netip.AddrPortFrom(destinationIP, destination.Port.Value()), isUDP)
++		if counter != nil {
++			defer counter.Close()
++		}
++	}
++	if !isUDP {
++		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter, DownloadCounter: counter}
++	} else if t.downlinkCounter != nil || counter != nil {
++		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter, downloadCounter: counter}
+ 	}
+ 
+ 	link := &transport.Link{
+diff --git a/transport/internet/downloadmonitor/monitor_other.go b/transport/internet/downloadmonitor/monitor_other.go
+new file mode 100644
+index 0000000..ebcd4cf
+--- /dev/null
++++ b/transport/internet/downloadmonitor/monitor_other.go
+@@ -0,0 +1,18 @@
++//go:build !windows
++
++package downloadmonitor
++
++import (
++	"net"
++	"net/netip"
++)
++
++type TunnelCounter struct{}
++
++func Start(string)                                                    {}
++func Track(string, net.Conn) uint64                                   { return 0 }
++func Untrack(uint64)                                                  {}
++func StartTunnel()                                                    {}
++func TrackTunnel(netip.AddrPort, netip.AddrPort, bool) *TunnelCounter { return nil }
++func (*TunnelCounter) Add(int32)                                      {}
++func (*TunnelCounter) Close()                                         {}
+diff --git a/transport/internet/downloadmonitor/monitor_windows.go b/transport/internet/downloadmonitor/monitor_windows.go
+new file mode 100644
+index 0000000..1ba72a1
+--- /dev/null
++++ b/transport/internet/downloadmonitor/monitor_windows.go
+@@ -0,0 +1,229 @@
++package downloadmonitor
++
++import (
++	"bufio"
++	"encoding/binary"
++	"encoding/hex"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unsafe"
++
++	"github.com/Microsoft/go-winio"
++	"golang.org/x/sys/windows"
++)
++
++const (
++	pipePrefix = "v2rayn-download-"
++	maxSockets = 4096
++	recordSize = 56
++	sioTCPInfo = 0xD8000027
++)
++
++type trackedSocket struct {
++	id   uint64
++	conn *net.TCPConn
++}
++
++type TunnelCounter struct {
++	id          uint64
++	client      netip.AddrPort
++	destination netip.AddrPort
++	udp         bool
++	sent        atomic.Uint64
++}
++
++var (
++	monitorPipe = os.Getenv("V2RAYN_DOWNLOAD_PIPE")
++	start       sync.Once
++	mu          sync.Mutex
++	nextID      uint64
++	sockets     map[uint64]*net.TCPConn
++	tunnels     map[uint64]*TunnelCounter
++)
++
++func enabled(tag string) bool {
++	return monitorPipe != "" && (tag == "socks" || tag == "socks2" || tag == "socks3")
++}
++
++func Start(tag string) {
++	if enabled(tag) {
++		start.Do(func() { go serve() })
++	}
++}
++
++func StartTunnel() {
++	if monitorPipe != "" {
++		start.Do(func() { go serve() })
++	}
++}
++
++func TrackTunnel(client, destination netip.AddrPort, udp bool) *TunnelCounter {
++	if monitorPipe == "" || !client.IsValid() || !destination.IsValid() {
++		return nil
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if len(sockets)+len(tunnels) >= maxSockets {
++		return nil
++	}
++	if tunnels == nil {
++		tunnels = make(map[uint64]*TunnelCounter)
++	}
++	nextID++
++	counter := &TunnelCounter{id: nextID, client: client, destination: destination, udp: udp}
++	tunnels[nextID] = counter
++	return counter
++}
++
++func (c *TunnelCounter) Add(size int32) {
++	c.sent.Add(uint64(size))
++}
++
++func (c *TunnelCounter) Close() {
++	mu.Lock()
++	delete(tunnels, c.id)
++	mu.Unlock()
++}
++
++func Track(tag string, conn net.Conn) uint64 {
++	if !enabled(tag) {
++		return 0
++	}
++	tcp, ok := conn.(*net.TCPConn)
++	if !ok || !tcp.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() || !tcp.LocalAddr().(*net.TCPAddr).IP.IsLoopback() {
++		return 0
++	}
++
++	mu.Lock()
++	defer mu.Unlock()
++	if len(sockets)+len(tunnels) >= maxSockets {
++		return 0
++	}
++	if sockets == nil {
++		sockets = make(map[uint64]*net.TCPConn)
++	}
++	nextID++
++	sockets[nextID] = tcp
++	return nextID
++}
++
++func Untrack(id uint64) {
++	mu.Lock()
++	delete(sockets, id)
++	mu.Unlock()
++}
++
++func serve() {
++	suffix, ok := strings.CutPrefix(monitorPipe, pipePrefix)
++	if !ok || len(suffix) != 32 {
++		return
++	}
++	if _, err := hex.DecodeString(suffix); err != nil {
++		return
++	}
++	user, err := windows.GetCurrentProcessToken().GetTokenUser()
++	if err != nil {
++		return
++	}
++	listener, err := winio.ListenPipe(`\\.\pipe\`+monitorPipe, &winio.PipeConfig{
++		SecurityDescriptor: "D:P(A;;GA;;;" + user.User.Sid.String() + ")",
++	})
++	if err != nil {
++		return
++	}
++	defer listener.Close()
++	for {
++		client, err := listener.Accept()
++		if err != nil {
++			return
++		}
++		client.SetWriteDeadline(time.Now().Add(time.Second))
++		writeSnapshot(client)
++		client.Close()
++	}
++}
++
++func writeSnapshot(client io.Writer) {
++	mu.Lock()
++	active := make([]trackedSocket, 0, len(sockets))
++	for id, conn := range sockets {
++		active = append(active, trackedSocket{id, conn})
++	}
++	tunnelFlows := make([]*TunnelCounter, 0, len(tunnels))
++	for _, counter := range tunnels {
++		tunnelFlows = append(tunnelFlows, counter)
++	}
++	mu.Unlock()
++
++	writer := bufio.NewWriter(client)
++	var header [8]byte
++	copy(header[:4], "DL02")
++	binary.LittleEndian.PutUint32(header[4:], uint32(len(active)+len(tunnelFlows)))
++	if _, err := writer.Write(header[:]); err != nil {
++		return
++	}
++	var record [recordSize]byte
++	writeRecord := func(id, sent uint64, client, destination netip.AddrPort, udp bool) error {
++		clientIP, destinationIP := client.Addr().As16(), destination.Addr().As16()
++		binary.LittleEndian.PutUint64(record[:8], id)
++		binary.LittleEndian.PutUint64(record[8:16], sent)
++		copy(record[16:32], clientIP[:])
++		copy(record[32:48], destinationIP[:])
++		binary.BigEndian.PutUint16(record[48:50], client.Port())
++		binary.BigEndian.PutUint16(record[50:52], destination.Port())
++		// Protocol number for the Windows socket owner lookup.
++		binary.LittleEndian.PutUint32(record[52:56], windows.IPPROTO_TCP)
++		if udp {
++			binary.LittleEndian.PutUint32(record[52:56], windows.IPPROTO_UDP)
++		}
++		_, err := writer.Write(record[:])
++		return err
++	}
++	for _, socket := range active {
++		if sent, ok := bytesSent(socket.conn); ok {
++			if err := writeRecord(socket.id, sent, socket.conn.RemoteAddr().(*net.TCPAddr).AddrPort(),
++				socket.conn.LocalAddr().(*net.TCPAddr).AddrPort(), false); err != nil {
++				return
++			}
++		} else {
++			// A socket can close after the map snapshot. ID zero marks an empty slot.
++			clear(record[:])
++			if _, err := writer.Write(record[:]); err != nil {
++				return
++			}
++		}
++	}
++	for _, counter := range tunnelFlows {
++		if err := writeRecord(counter.id, counter.sent.Load(), counter.client, counter.destination, counter.udp); err != nil {
++			return
++		}
++	}
++	writer.Flush()
++}
++
++func bytesSent(conn *net.TCPConn) (uint64, bool) {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return 0, false
++	}
++	var bytesOut uint64
++	var valid bool
++	err = raw.Control(func(fd uintptr) {
++		// SIO_TCP_INFO version zero returns TCP_INFO_v0. BytesOut is at offset 48.
++		var tcpInfo [11]uint64
++		var version, size uint32
++		err := windows.WSAIoctl(windows.Handle(fd), sioTCPInfo,
++			(*byte)(unsafe.Pointer(&version)), 4, (*byte)(unsafe.Pointer(&tcpInfo[0])),
++			uint32(unsafe.Sizeof(tcpInfo)), &size, nil, 0)
++		if err == nil && size >= 56 {
++			bytesOut, valid = tcpInfo[6], true
++		}
++	})
++	return bytesOut, err == nil && valid
++}
+diff --git a/transport/internet/downloadmonitor/monitor_windows_test.go b/transport/internet/downloadmonitor/monitor_windows_test.go
+new file mode 100644
+index 0000000..baecae8
+--- /dev/null
++++ b/transport/internet/downloadmonitor/monitor_windows_test.go
+@@ -0,0 +1,58 @@
++package downloadmonitor
++
++import (
++	"bytes"
++	"encoding/binary"
++	"net/netip"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++func TestTunnelDownloadSnapshot(t *testing.T) {
++	previousPipe := monitorPipe
++	monitorPipe = "test"
++	t.Cleanup(func() { monitorPipe = previousPipe })
++
++	client := netip.MustParseAddrPort("192.0.2.1:40123")
++	remote := netip.MustParseAddrPort("198.51.100.2:443")
++	for _, test := range []struct {
++		name string
++		udp  bool
++		want uint32
++	}{
++		{"TCP", false, windows.IPPROTO_TCP},
++		{"UDP", true, windows.IPPROTO_UDP},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			counter := TrackTunnel(client, remote, test.udp)
++			if counter == nil {
++				t.Fatal("tunnel flow was not tracked")
++			}
++			defer counter.Close()
++			counter.Add(100)
++			counter.Add(200)
++
++			var snapshot bytes.Buffer
++			writeSnapshot(&snapshot)
++			data := snapshot.Bytes()
++			if len(data) != 8+recordSize || string(data[:4]) != "DL02" ||
++				binary.LittleEndian.Uint32(data[4:8]) != 1 {
++				t.Fatalf("unexpected pipe snapshot: %x", data)
++			}
++			record := data[8:]
++			if got := binary.LittleEndian.Uint64(record[8:16]); got != 300 {
++				t.Errorf("download bytes = %d, want 300", got)
++			}
++			if got := binary.LittleEndian.Uint32(record[52:56]); got != test.want {
++				t.Errorf("IP protocol = %d, want %d", got, test.want)
++			}
++			clientIP, remoteIP := client.Addr().As16(), remote.Addr().As16()
++			if !bytes.Equal(record[16:32], clientIP[:]) || !bytes.Equal(record[32:48], remoteIP[:]) ||
++				binary.BigEndian.Uint16(record[48:50]) != client.Port() ||
++				binary.BigEndian.Uint16(record[50:52]) != remote.Port() {
++				t.Errorf("wrong flow addresses in snapshot: %x", record[16:52])
++			}
++		})
++	}
++}

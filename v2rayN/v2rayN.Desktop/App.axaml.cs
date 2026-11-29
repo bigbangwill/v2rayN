@@ -22,6 +22,7 @@ public partial class App : Application
         {
             if (!Design.IsDesignMode)
             {
+                CoreManager.Instance.EnableDownloadMonitor = OperatingSystem.IsWindows();
                 AppManager.Instance.InitComponents();
                 DataContext = StatusBarViewModel.Instance;
             }

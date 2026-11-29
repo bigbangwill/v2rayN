@@ -7,6 +7,7 @@ public class CoreManager
 {
     private static readonly Lazy<CoreManager> _instance = new(() => new());
     public static CoreManager Instance => _instance.Value;
+    public bool EnableDownloadMonitor { get; set; }
     private Config _config;
 
     [SupportedOSPlatform("windows")]
@@ -17,6 +18,15 @@ public class CoreManager
     private bool _linuxSudo = false;
     private Func<bool, string, Task>? _updateFunc;
     private const string _tag = "CoreHandler";
+
+    public (string? Pipe, bool UseTunnelApi, int MainCorePid, int PreCorePid) GetDownloadMonitor()
+    {
+        var pre = Volatile.Read(ref _processPreService);
+        var main = Volatile.Read(ref _processService);
+        return (pre?.DownloadMonitorPipe ?? main?.DownloadMonitorPipe,
+            pre?.HasTunnelDownloadApi == true || main?.HasTunnelDownloadApi == true,
+            main?.Id ?? 0, pre?.Id ?? 0);
+    }
 
     public async Task Init(Config config, Func<bool, string, Task> updateFunc)
     {
@@ -91,7 +101,7 @@ public class CoreManager
             await WindowsUtils.RemoveTunDevice();
         }
 
-        if (!await CoreStart(mainContext))
+        if (!await CoreStart(mainContext, preContext?.IsTunEnabled == true))
         {
             return;
         }
@@ -186,14 +196,17 @@ public class CoreManager
 
     #region Private
 
-    private async Task<bool> CoreStart(CoreConfigContext context)
+    private async Task<bool> CoreStart(CoreConfigContext context, bool preTunEnabled)
     {
         var node = context.Node;
         var coreType = AppManager.Instance.GetCoreType(node, node.ConfigType);
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(coreType);
 
         var displayLog = node.ConfigType != EConfigType.Custom || node.DisplayLog;
-        var proc = await RunProcess(coreInfo, Global.CoreConfigFileName, displayLog, true, context.IsTunEnabled);
+        var monitorDownloads = EnableDownloadMonitor && OperatingSystem.IsWindows() && !preTunEnabled
+            && node.ConfigType != EConfigType.Custom
+            && (coreType == ECoreType.Xray || (context.IsTunEnabled && coreType == ECoreType.sing_box));
+        var proc = await RunProcess(coreInfo, Global.CoreConfigFileName, displayLog, true, context.IsTunEnabled, monitorDownloads);
         if (proc is null)
         {
             return false;
@@ -227,7 +240,9 @@ public class CoreManager
         }
 
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(preCoreType);
-        var proc = await RunProcess(coreInfo, Global.CorePreConfigFileName, true, true, preContext.IsTunEnabled);
+        var monitorDownloads = EnableDownloadMonitor && OperatingSystem.IsWindows() && preContext.IsTunEnabled
+            && preCoreType is ECoreType.sing_box or ECoreType.Xray;
+        var proc = await RunProcess(coreInfo, Global.CorePreConfigFileName, true, true, preContext.IsTunEnabled, monitorDownloads);
         if (proc is null)
         {
             return false;
@@ -328,7 +343,7 @@ public class CoreManager
             && isNonWindows;
     }
 
-    private async Task<ProcessService?> RunProcess(CoreInfo? coreInfo, string configPath, bool displayLog, bool mayNeedSudo, bool isTunLaunch = false)
+    private async Task<ProcessService?> RunProcess(CoreInfo? coreInfo, string configPath, bool displayLog, bool mayNeedSudo, bool isTunLaunch = false, bool monitorDownloads = false)
     {
         var fileName = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out var msg);
         if (fileName.IsNullOrEmpty())
@@ -347,7 +362,7 @@ public class CoreManager
                 return await CoreAdminManager.Instance.RunProcessAsLinuxSudo(fileName, coreInfo, configPath);
             }
 
-            return await RunProcessNormal(fileName, coreInfo, configPath, displayLog);
+            return await RunProcessNormal(fileName, coreInfo, configPath, displayLog, monitorDownloads);
         }
         catch (Exception ex)
         {
@@ -357,12 +372,18 @@ public class CoreManager
         }
     }
 
-    private async Task<ProcessService?> RunProcessNormal(string fileName, CoreInfo? coreInfo, string configPath, bool displayLog)
+    private async Task<ProcessService?> RunProcessNormal(string fileName, CoreInfo? coreInfo, string configPath, bool displayLog, bool monitorDownloads)
     {
         var environmentVars = new Dictionary<string, string>();
         foreach (var kv in coreInfo.Environment)
         {
             environmentVars[kv.Key] = string.Format(kv.Value, coreInfo.AbsolutePath ? Utils.GetBinConfigPath(configPath).AppendQuotes() : configPath);
+        }
+
+        var downloadPipe = monitorDownloads && coreInfo.CoreType == ECoreType.Xray ? $"v2rayn-download-{Guid.NewGuid():N}" : null;
+        if (downloadPipe is not null)
+        {
+            environmentVars["V2RAYN_DOWNLOAD_PIPE"] = downloadPipe;
         }
 
         var procService = new ProcessService(
@@ -373,7 +394,11 @@ public class CoreManager
             redirectInput: false,
             environmentVars: environmentVars,
             updateFunc: _updateFunc
-        );
+        )
+        {
+            DownloadMonitorPipe = downloadPipe,
+            HasTunnelDownloadApi = monitorDownloads && coreInfo.CoreType == ECoreType.sing_box,
+        };
 
         await procService.StartAsync();
 

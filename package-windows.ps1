@@ -30,6 +30,20 @@ function Run {
     }
 }
 
+function Build-MonitoredXray([string]$Source, [string]$Architecture, [string]$Destination) {
+    $previousGoOS, $previousGoArch, $previousCgo = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
+    Push-Location -LiteralPath $Source
+    try {
+        $env:GOOS = 'windows'
+        $env:GOARCH = $Architecture
+        $env:CGO_ENABLED = '0'
+        Run 'go' @('build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-ldflags', '-s -w', '-o', $Destination, './main')
+    } finally {
+        $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $previousGoOS, $previousGoArch, $previousCgo
+        Pop-Location
+    }
+}
+
 function Escape-Xml([string]$Value) {
     return [System.Security.SecurityElement]::Escape($Value)
 }
@@ -245,6 +259,9 @@ if ($LASTEXITCODE -ne 0 -or -not ($runtimes -match '^Microsoft\.NETCore\.App 8\.
 if ($Arch -eq 'i386') { $Arch = 'x86' }
 $arches = if ($Arch -eq 'all') { @('x64','x86','arm64') } else { @($Arch) }
 $flavors = if ($Flavor -eq 'all') { @('wpf','desktop') } else { @($Flavor) }
+if ($flavors -contains 'desktop' -and -not (Get-Command 'go' -ErrorAction SilentlyContinue)) {
+    throw 'Go 1.27 or newer is required to build the Windows Desktop Xray download monitor.'
+}
 $archMap = @{
     x64 = @{ Rid='win-x64'; Wix='x64'; Machine=0x8664; BurnProgramFiles='ProgramFiles64Folder'; RegBitness='always64' }
     x86 = @{ Rid='win-x86'; Wix='x86'; Machine=0x014c; BurnProgramFiles='ProgramFilesFolder'; RegBitness='always32' }
@@ -509,6 +526,21 @@ $singRelease = Get-OfficialRelease 'SagerNet/sing-box' $SingBoxRef
 $singVersion = ([string]$singRelease.tag_name) -replace '^v', ''
 Write-Host "Official core releases: Xray $($xrayRelease.tag_name); sing-box $($singRelease.tag_name)"
 
+$xraySource = $null
+if ($flavors -contains 'desktop') {
+    $script:Stage = 'Preparing Xray source for the Desktop download monitor'
+    $xrayMonitorTag = if ($XrayRef) { [string]$xrayRelease.tag_name } else { 'v26.11.9' }
+    $xraySource = Join-Path $work ("xray-monitor-" + [guid]::NewGuid().ToString('N'))
+    Run 'git' @('clone', '--quiet', '--depth', '1', '--branch', $xrayMonitorTag, 'https://github.com/XTLS/Xray-core.git', $xraySource)
+    if ($xrayMonitorTag -eq 'v26.11.9') {
+        $xrayCommit = & git -C $xraySource rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $xrayCommit -ne '676eaf66f8f05d4d558ee7a74b4736623d3feeb9') {
+            throw 'The Xray v26.11.9 source does not match the commit used for the download monitor.'
+        }
+    }
+    Run 'git' @('-C', $xraySource, 'apply', (Join-Path $root 'patches/xray-active-downloads.patch'))
+}
+
 $themePath = Join-Path $work 'v2rayN-theme.xml'
 [System.IO.File]::WriteAllText($themePath, $themeTemplate, [System.Text.UTF8Encoding]::new($false))
 
@@ -564,6 +596,11 @@ try {
             $binDest = Join-Path $out 'bin'
             New-Item -ItemType Directory -Force -Path $binDest | Out-Null
             Copy-Item -Path (Join-Path $binSource '*') -Destination $binDest -Recurse -Force
+            if ($flavor -eq 'desktop') {
+                $script:Stage = "Building Xray with Active Downloads for $arch"
+                $goArch = @{ x86='386'; x64='amd64'; arm64='arm64' }[$arch]
+                Build-MonitoredXray $xraySource $goArch (Join-Path $binDest 'xray/xray.exe')
+            }
             foreach ($core in @('xray/xray.exe', 'sing_box/sing-box.exe')) {
                 $corePath = Join-Path $binDest $core
                 if (-not (Test-Path -LiteralPath $corePath)) { throw "Required native core missing: $corePath" }

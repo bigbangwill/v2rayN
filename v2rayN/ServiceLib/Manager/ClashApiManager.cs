@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 
 namespace ServiceLib.Manager;
 
@@ -228,6 +229,9 @@ public sealed class ClashApiManager
 
         return null;
     }
+
+    public Task<ClashConnections?> GetConnections(HttpClient client, CancellationToken cancellationToken)
+        => client.GetFromJsonAsync($"{ApiUrl}/connections", AppJsonContext.Default.ClashConnections, cancellationToken);
 
     public async Task CloseConnection(string id)
     {

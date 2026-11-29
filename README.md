@@ -32,6 +32,16 @@ Download the latest release here:
 
 ---
 
+## Active Downloads on Windows Desktop
+
+Open **Active downloads** in the message pane to see each downloading process and its
+current transfer rate. Xray TUN mode includes TCP and UDP transfers.
+
+The Windows Desktop installer built by `package-windows.ps1` includes a patched
+Xray core. Building it requires Go 1.27 or newer. The patch targets Xray v26.11.9
+by default. Keep the bundled Xray executable for Active Downloads when updating
+other cores.
+
 ## Documentation / 使用文档
 
 Read the Wiki for usage guides and configuration details.

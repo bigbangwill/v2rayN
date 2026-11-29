@@ -9,6 +9,7 @@ public partial class MsgView : ReactiveUserControl<MsgViewModel>
     public MsgView()
     {
         InitializeComponent();
+        btnActiveDownloads.IsVisible = OperatingSystem.IsWindows();
         txtMsg.TextArea.TextView.Options.EnableHyperlinks = false;
 
         this.WhenActivated(disposables =>
@@ -28,6 +29,19 @@ public partial class MsgView : ReactiveUserControl<MsgViewModel>
                 kv => kv.Key,
                 kv => (IBrush)new SolidColorBrush(Color.Parse(kv.Value))
             ));
+    }
+
+    private void ActiveDownloads_Click(object? sender, RoutedEventArgs e)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var expanded = btnActiveDownloads.IsChecked == true;
+            consoleGrid.ColumnDefinitions[0].MinWidth = expanded ? 64 : 0;
+            consoleGrid.ColumnDefinitions[2].MinWidth = expanded ? 216 : 0;
+            Grid.SetColumnSpan(txtMsg, expanded ? 1 : 3);
+            downloadsSplitter.IsVisible = expanded;
+            downloadMonitorHost.Content = expanded ? new ActiveDownloadsView() : null;
+        }
     }
 
     private void ShowMsg(object msg)

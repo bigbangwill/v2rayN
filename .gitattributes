@@ -2,6 +2,7 @@
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
 * text=auto
+patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 
 ###############################################################################
 # Set default behavior for command prompt diff.
